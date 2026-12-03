@@ -10,6 +10,9 @@ const listMethod = "provider-usage.v1.listResources";
 const getMethod = "provider-usage.v1.getResource";
 const providerId = "DeepSeek";
 const outputMarker = "DEEPSEEK_BALANCE_RESULT ";
+// CSI (cursor, colour, erase) and OSC (window title) sequences that ConPTY
+// inserts into terminal output on Windows.
+const ansiEscapes = /\u001B\[[0-?]*[ -/]*[@-~]|\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)/g;
 
 const resourceSchema = z.object({
   accountKey: z.null(),
@@ -98,6 +101,10 @@ const query = String.raw`
   console.log(${JSON.stringify(outputMarker)} + JSON.stringify(result));
 `;
 
+// The script travels as base64: Windows shells strip the double quotes from
+// an inline -e script, and the payload needs no quoting at all.
+const encodedQuery = Buffer.from(`(async () => {${query}})()`, "utf8").toString("base64");
+
 function unavailable(message: string): Measurement {
   return {
     accountKey: null,
@@ -109,7 +116,7 @@ function unavailable(message: string): Measurement {
 async function readFromHost(terminals: BbPluginApi["sdk"]["terminals"], hostId: string) {
   const terminal = await terminals.create({
     scope: { kind: "host_path", hostId, cwd: null },
-    start: { mode: "argv", argv: ["node", "--input-type=module", "-e", query] },
+    start: { mode: "argv", argv: ["node", "-e", "eval(atob(process.argv[1]))", encodedQuery] },
     title: "Refresh DeepSeek balance",
     cols: 200,
     rows: 24,
@@ -119,9 +126,12 @@ async function readFromHost(terminals: BbPluginApi["sdk"]["terminals"], hostId: 
     while (!signal.aborted) {
       const output = await terminals.output({ terminalId: terminal.id, tailBytes: 4_096, signal });
       const text = Buffer.concat(output.chunks.map(({ dataBase64 }) =>
-        Buffer.from(dataBase64, "base64"))).toString("utf8");
-      const line = text.split(/\r?\n/).find((entry) => entry.startsWith(outputMarker));
-      if (line) return queryResultSchema.parse(JSON.parse(line.slice(outputMarker.length)));
+        Buffer.from(dataBase64, "base64"))).toString("utf8").replace(ansiEscapes, "");
+      const line = text.split(/\r?\n/).find((entry) => entry.includes(outputMarker));
+      if (line) {
+        const json = line.slice(line.indexOf(outputMarker) + outputMarker.length).trim();
+        return queryResultSchema.parse(JSON.parse(json));
+      }
       if (output.status === "exited" || output.status === "disconnected") break;
       await delay(200, undefined, { signal });
     }
