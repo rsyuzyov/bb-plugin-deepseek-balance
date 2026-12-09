@@ -67,15 +67,59 @@ const queryResultSchema = z.discriminatedUnion("status", [
     balances: z.array(balanceSchema).min(1).max(2),
     observedAt: z.number().int().positive(),
   }),
-  z.object({ status: z.enum(["missing-key", "rejected-key", "unavailable"]) }),
+  z.object({
+    status: z.enum(["missing-key", "rejected-key", "not-configured", "unavailable"]),
+  }),
 ]);
 
 // Host terminals inherit BB's encrypted machine environment. Only the
 // allowlisted balance fields come back from this short-lived process.
+// DEEPSEEK_API_KEY is global to BB, so every machine would otherwise answer
+// with the same account balance. Only report where DeepSeek is actually set up
+// locally: DSH credentials or a stored OpenCode DeepSeek credential.
 const query = String.raw`
+  const { execFile } = await import("node:child_process");
+  const { existsSync } = await import("node:fs");
+  const { homedir } = await import("node:os");
+
+  function readOpencodeAuthList() {
+    return new Promise((resolve) => {
+      execFile("opencode", ["auth", "list"], { timeout: 6000, windowsHide: true },
+        (error, stdout) => resolve(error ? "" : String(stdout)));
+    });
+  }
+
+  // Handles both OpenCode layouts: 2.x table rows with a "stored" column and
+  // 1.x sections where credentials precede the "Environment" heading.
+  function hasStoredCredential(output, providerPattern) {
+    let insideEnvironmentSection = false;
+    for (const rawLine of output.split(/\r?\n/)) {
+      const line = rawLine.replace(
+        /\u001B\[[0-?]*[ -/]*[@-~]|\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)/g, "");
+      const text = line.replace(/^[^\p{L}]+/u, "");
+      if (/^Environment\b/iu.test(text)) {
+        insideEnvironmentSection = true;
+        continue;
+      }
+      if (/^Credentials\b/iu.test(text)) {
+        insideEnvironmentSection = false;
+        continue;
+      }
+      if (!providerPattern.test(text)) continue;
+      if (/\bstored\b/iu.test(text)) return true;
+      if (/\benvironment\b/iu.test(text)) continue;
+      if (!insideEnvironmentSection) return true;
+    }
+    return false;
+  }
+
   async function readBalance() {
     const key = process.env.DEEPSEEK_API_KEY?.trim();
     if (!key) return { status: "missing-key" };
+    const hasDshCredentials = existsSync(homedir() + "/.dsh/.credentials.yaml");
+    const hasOpencodeCredential = hasStoredCredential(
+      await readOpencodeAuthList(), /deepseek/iu);
+    if (!hasDshCredentials && !hasOpencodeCredential) return { status: "not-configured" };
     const response = await fetch("https://api.deepseek.com/user/balance", {
       headers: { Authorization: "Bearer " + key, Accept: "application/json" },
       redirect: "error",
@@ -171,6 +215,9 @@ export default function deepSeekBalance(bb: BbPluginApi) {
         .catch(() => ({ status: "unavailable" as const }));
       if (result.status === "missing-key") return unavailable("Set DEEPSEEK_API_KEY in BB Environment variables.");
       if (result.status === "rejected-key") return unavailable("DeepSeek rejected the API key.");
+      if (result.status === "not-configured") {
+        return unavailable("DeepSeek is not set up on this machine: no DSH credentials or OpenCode account.");
+      }
       if (result.status !== "ok") return unavailable("Could not read the DeepSeek balance.");
 
       const balances = result.balances.map(({ currency, total_balance }) => `${total_balance} ${currency}`);
