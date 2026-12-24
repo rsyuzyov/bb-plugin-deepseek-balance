@@ -68,18 +68,19 @@ const queryResultSchema = z.discriminatedUnion("status", [
     observedAt: z.number().int().positive(),
   }),
   z.object({
-    status: z.enum(["missing-key", "rejected-key", "not-configured", "unavailable"]),
+    status: z.enum(["missing-key", "rejected-credentials", "not-configured", "unavailable"]),
   }),
 ]);
 
 // Host terminals inherit BB's encrypted machine environment. Only the
 // allowlisted balance fields come back from this short-lived process.
-// DEEPSEEK_API_KEY is global to BB, so every machine would otherwise answer
-// with the same account balance. Only report where DeepSeek is actually set up
-// locally: DSH credentials or a stored OpenCode DeepSeek credential.
+// Prefer the local DSH account sign-in token, then a local DSH API key, then
+// BB's global DEEPSEEK_API_KEY. Only report where DeepSeek is actually set up
+// locally: DSH credentials or a stored OpenCode DeepSeek credential, so a host
+// that merely inherits the global key does not show another account's balance.
 const query = String.raw`
   const { execFile } = await import("node:child_process");
-  const { existsSync } = await import("node:fs");
+  const { existsSync, readFileSync } = await import("node:fs");
   const { homedir } = await import("node:os");
 
   function readOpencodeAuthList() {
@@ -113,20 +114,81 @@ const query = String.raw`
     return false;
   }
 
+  function parseYamlScalar(raw) {
+    const value = raw.trim();
+    if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+      try { return JSON.parse(value); } catch { return value.slice(1, -1); }
+    }
+    if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) {
+      return value.slice(1, -1).replace(/''/g, "'");
+    }
+    return value;
+  }
+
+  // DSH stores credentials as a plain block-mapping YAML document; parse this
+  // small subset without adding a YAML dependency to the host query.
+  function parseCredentialDocument(text) {
+    const root = {};
+    const stack = [{ indent: -1, value: root }];
+    for (const rawLine of text.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      const indent = rawLine.length - rawLine.trimStart().length;
+      const match = /^([^:#][^:]*?):(?:\s+(.*))?$/.exec(trimmed);
+      if (!match) continue;
+      const key = match[1].trim();
+      const rawValue = match[2];
+      while (stack.length > 1 && stack[stack.length - 1].indent >= indent) stack.pop();
+      const parent = stack[stack.length - 1].value;
+      if (rawValue === undefined || rawValue.trim() === "") {
+        const child = {};
+        parent[key] = child;
+        stack.push({ indent, value: child });
+      } else {
+        parent[key] = parseYamlScalar(rawValue);
+      }
+    }
+    return root;
+  }
+
+  function readDshCredentials(path) {
+    try {
+      return parseCredentialDocument(readFileSync(path, "utf8"));
+    } catch {
+      return undefined;
+    }
+  }
+
   async function readBalance() {
-    const key = process.env.DEEPSEEK_API_KEY?.trim();
-    if (!key) return { status: "missing-key" };
-    const hasDshCredentials = existsSync(homedir() + "/.dsh/.credentials.yaml");
+    const dshCredentialsPath = homedir() + "/.dsh/.credentials.yaml";
+    const hasDshCredentials = existsSync(dshCredentialsPath);
     const hasOpencodeCredential = hasStoredCredential(
       await readOpencodeAuthList(), /deepseek/iu);
     if (!hasDshCredentials && !hasOpencodeCredential) return { status: "not-configured" };
-    const response = await fetch("https://api.deepseek.com/user/balance", {
-      headers: { Authorization: "Bearer " + key, Accept: "application/json" },
-      redirect: "error",
-      signal: AbortSignal.timeout(8000),
-    });
+    const credentials = hasDshCredentials ? readDshCredentials(dshCredentialsPath) : undefined;
+    const accountGrant = credentials?.records?.["deepseek-account-platform/default"];
+    const accountToken = typeof accountGrant?.payload?.token === "string"
+      ? accountGrant.payload.token.trim()
+      : "";
+    const localApiKey = typeof credentials?.refs?.DEEPSEEK_API_KEY === "string"
+      ? credentials.refs.DEEPSEEK_API_KEY.trim()
+      : "";
+    const apiKey = localApiKey || (process.env.DEEPSEEK_API_KEY || "").trim();
+    const candidates = [];
+    if (accountToken) candidates.push({ "x-dsh-auth-token": accountToken, Accept: "application/json" });
+    if (apiKey) candidates.push({ Authorization: "Bearer " + apiKey, Accept: "application/json" });
+    if (candidates.length === 0) return { status: "missing-key" };
+    let response;
+    for (const headers of candidates) {
+      response = await fetch("https://api.deepseek.com/user/balance", {
+        headers,
+        redirect: "error",
+        signal: AbortSignal.timeout(8000),
+      });
+      if (response.status !== 401 && response.status !== 403) break;
+    }
     if (response.status === 401 || response.status === 403) {
-      return { status: "rejected-key" };
+      return { status: "rejected-credentials" };
     }
     if (!response.ok) return { status: "unavailable" };
     const body = await response.json();
@@ -213,8 +275,12 @@ export default function deepSeekBalance(bb: BbPluginApi) {
       }
       const result = await readFromHost(bb.sdk.terminals, resource.scope.hostId)
         .catch(() => ({ status: "unavailable" as const }));
-      if (result.status === "missing-key") return unavailable("Set DEEPSEEK_API_KEY in BB Environment variables.");
-      if (result.status === "rejected-key") return unavailable("DeepSeek rejected the API key.");
+      if (result.status === "missing-key") {
+        return unavailable("Sign in to DeepSeek in DSH or set DEEPSEEK_API_KEY in BB Environment variables.");
+      }
+      if (result.status === "rejected-credentials") {
+        return unavailable("DeepSeek rejected the API key or account sign-in.");
+      }
       if (result.status === "not-configured") {
         return unavailable("DeepSeek is not set up on this machine: no DSH credentials or OpenCode account.");
       }

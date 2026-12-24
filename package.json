@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-deepseek-balance",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "type": "module",
   "engines": {
     "bb": ">=0.50",
@@ -8,7 +8,7 @@
   },
   "bb": {
     "name": "DeepSeek Balance",
-    "description": "See your DeepSeek API balance beside your subscription limits in Provider Usage. Refresh it for the selected machine. Requires Node.js 18 or later and a DeepSeek API key.",
+    "description": "See your DeepSeek API balance beside your subscription limits in Provider Usage. Refresh it for the selected machine. Requires Node.js 18 or later and either a DSH DeepSeek account sign-in or an API key.",
     "branding": {
       "icon": "Wallet"
     },
